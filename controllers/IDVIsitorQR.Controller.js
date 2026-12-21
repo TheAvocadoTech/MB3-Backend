@@ -83,7 +83,9 @@ const BEAM_ANGLES = {
 // This normalizes both sides so comparisons always work regardless of format/case.
 const normalizeMac = (mac) => {
   if (!mac) return "";
-  const clean = String(mac).toLowerCase().replace(/[^0-9a-f]/g, "");
+  const clean = String(mac)
+    .toLowerCase()
+    .replace(/[^0-9a-f]/g, "");
   if (clean.length !== 12) return clean; // return as-is if not a full MAC
   return clean.match(/.{2}/g).join(":");
 };
@@ -1842,30 +1844,61 @@ exports.getVisitorLocation = async (req, res) => {
 
     const rawData = matchedAsset.raw || matchedAsset;
 
+    const hasNum = (v) =>
+      v !== null && v !== undefined && Number.isFinite(Number(v));
+
+    const rawX = hasNum(rawData.x) ? Number(rawData.x) : null;
+    const rawY = hasNum(rawData.y) ? Number(rawData.y) : null;
+
+    // Treat (0,0) as untracked sentinel; require real non-null coordinates
+    const hasPixelCoords =
+      rawX !== null && rawY !== null && !(rawX === 0 && rawY === 0);
+
+    const rssi = hasNum(rawData.rssi) ? Number(rawData.rssi) : null;
+    const beam = hasNum(rawData.beam) ? Number(rawData.beam) : null;
+    const apMac = rawData.ap_mac || matchedAsset.ap_mac || null;
+    const apName = rawData.ap_name || matchedAsset.ap_name || null;
+    const lastSeen = rawData.last_seen ?? matchedAsset.last_seen ?? null;
+
+    const mapId = rawData.map_id || matchedAsset.map_id || null;
+
+    const mapConfig = mapId ? MAP_CONFIGS[mapId] : null;
+    const ppm = mapConfig?.ppm || 50.07391564392213;
+
     const targetX = 5525.298750495607;
     const targetY = 2491.837930104785;
-    const distance =
-      rawData.x && rawData.y
-        ? Math.sqrt(
-            Math.pow(rawData.x - targetX, 2) + Math.pow(rawData.y - targetY, 2),
-          )
-        : null;
 
-    const proximityStatus =
-      distance !== null
-        ? distance < 100
-          ? "Very Close"
-          : distance < 300
-            ? "Close"
-            : distance < 500
-              ? "Moderate"
-              : "Far"
-        : "Unknown";
+    const distance = hasPixelCoords
+      ? (() => {
+          const pixels = Math.hypot(rawX - targetX, rawY - targetY);
+          return {
+            pixels,
+            meters: pixels / ppm,
+          };
+        })()
+      : null;
 
-    const stability = matchedAsset.stability || 1.0;
+    const proximityStatus = distance
+      ? distance.meters < 2
+        ? "Very Close"
+        : distance.meters < 6
+          ? "Close"
+          : distance.meters < 15
+            ? "Moderate"
+            : "Far"
+      : "Unknown";
+
+    const stability = matchedAsset.stability ?? 1.0;
     const isStable = stability > 0.7;
-    const beamAngle =
-      rawData.beam !== undefined ? BEAM_ANGLES[rawData.beam] : null;
+
+    const beamAngle = beam !== null ? (BEAM_ANGLES[beam] ?? beam * 20) : null;
+
+    const tracked = hasPixelCoords || rssi !== null || apMac !== null;
+
+    let worldCoords = null;
+    if (hasPixelCoords && mapId && mapConfig) {
+      worldCoords = convertMistToWorld(rawX, rawY, mapId);
+    }
 
     const locationData = {
       visitor: {
@@ -1881,41 +1914,62 @@ exports.getVisitorLocation = async (req, res) => {
         qrExpiresAt: visitor.qrExpiresAt,
       },
       location: {
-        x: rawData.x || null,
-        y: rawData.y || null,
-        name: rawData.name || matchedAsset.device_name,
-        mac: rawData.mac,
-        map_id: rawData.map_id,
-        ap_mac: rawData.ap_mac,
-        last_seen: rawData.last_seen,
-        rssi: rawData.rssi,
-        beam: rawData.beam,
+        x: hasPixelCoords ? rawX : null,
+        y: hasPixelCoords ? rawY : null,
+        pixel_coordinates: hasPixelCoords
+          ? { x: rawX, y: rawY }
+          : { x: null, y: null },
+        lat: null,
+        lng: null,
+        world_coordinates: worldCoords,
+
+        mac: rawData.mac || visitor.mistMacAddress || null,
+        name: rawData.name || matchedAsset.device_name || visitor.idNumber,
+        device_name:
+          rawData.device_name ||
+          rawData.name ||
+          matchedAsset.device_name ||
+          visitor.idNumber,
+        manufacture: rawData.manufacture || matchedAsset.manufacture || null,
+
+        map_id: mapId,
+        ap_mac: apMac,
+        ap_name: apName,
+        rssi,
+        beam,
         beam_angle: beamAngle,
-        device_name: rawData.device_name,
-        manufacture: rawData.manufacture,
-        stability: stability,
+        last_seen: lastSeen,
+        radius: rawData.radius || matchedAsset.radius || 5,
+
+        stability,
         is_stable: isStable,
-        smoothed_position: matchedAsset.position || null,
-        ap_history: matchedAsset.apHistory || [],
+        smoothed_position: hasPixelCoords
+          ? matchedAsset.position || null
+          : null,
+        ap_history: matchedAsset.apHistory || matchedAsset.detections || [],
+
+        tracked,
+        position_source: hasPixelCoords ? "mist_live" : "none",
+        detections_count:
+          matchedAsset.detections_count ?? matchedAsset.detections?.length ?? 0,
+        reason: tracked
+          ? null
+          : "Tag is registered in Mist, but no AP has reported a BLE detection yet (no RSSI / coordinates).",
       },
-      target_coordinates: { x: targetX, y: targetY },
-      distance: distance,
+      target_coordinates: {
+        x: targetX,
+        y: targetY,
+      },
+      distance,
       proximity: proximityStatus,
       timestamp: new Date().toISOString(),
     };
 
-    if (rawData.map_id) {
-      const worldCoords = convertMistToWorld(
-        rawData.x,
-        rawData.y,
-        rawData.map_id,
-      );
-      locationData.location.world_coordinates = worldCoords;
-    }
-
     res.status(200).json({
       success: true,
-      message: "Visitor location retrieved successfully",
+      message: tracked
+        ? "Visitor location retrieved successfully"
+        : "Visitor location retrieved (tag registered, waiting for BLE signal)",
       data: locationData,
     });
   } catch (error) {
