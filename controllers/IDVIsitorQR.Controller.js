@@ -85,20 +85,62 @@ const getMistHeaders = () => ({
   "Content-Type": "application/json",
 });
 
+// const fetchAssetLocations = async () => {
+//   try {
+//     const processedAssets = await AssetTracker.getAssets();
+//     return processedAssets;
+//   } catch (error) {
+//     console.error("Mist API Error:", error.response?.data || error.message);
+//     const url = `${MIST_API_BASE}/sites/${MIST_SITE_ID}/stats/assets`;
+//     const response = await axios.get(url, {
+//       headers: getMistHeaders(),
+//     });
+//     return response.data;
+//   }
+// };
 const fetchAssetLocations = async () => {
+  // First attempt: use your existing asset tracker
   try {
     const processedAssets = await AssetTracker.getAssets();
-    return processedAssets;
+
+    if (Array.isArray(processedAssets) && processedAssets.length > 0) {
+      console.log(`✅ AssetTracker returned ${processedAssets.length} assets`);
+      return processedAssets;
+    }
+
+    console.warn(
+      "⚠️ AssetTracker returned empty assets. Trying direct Mist API...",
+    );
   } catch (error) {
-    console.error("Mist API Error:", error.response?.data || error.message);
+    console.warn("⚠️ AssetTracker failed:", error.message);
+  }
+
+  // Second attempt: direct Mist API
+  try {
     const url = `${MIST_API_BASE}/sites/${MIST_SITE_ID}/stats/assets`;
+
     const response = await axios.get(url, {
       headers: getMistHeaders(),
+      timeout: 15000,
     });
-    return response.data;
+
+    const assets = Array.isArray(response.data)
+      ? response.data
+      : response.data?.results || response.data?.data || [];
+
+    console.log(`✅ Direct Mist API returned ${assets.length} assets`);
+
+    return assets;
+  } catch (error) {
+    console.error(
+      "❌ Direct Mist API failed:",
+      error.response?.status,
+      error.response?.data || error.message,
+    );
+
+    throw error;
   }
 };
-
 const fetchMapDetails = async (mapId) => {
   try {
     const url = `${MIST_API_BASE}/sites/${MIST_SITE_ID}/maps/${mapId}`;
