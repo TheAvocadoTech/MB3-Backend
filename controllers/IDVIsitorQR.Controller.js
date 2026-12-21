@@ -77,6 +77,35 @@ const BEAM_ANGLES = {
 };
 
 // ============================
+// MAC NORMALIZATION HELPERS
+// ============================
+// Mist returns MACs like "c6:88:9a:8e:16:1b" while your DB stores "c6889a8e161b".
+// This normalizes both sides so comparisons always work regardless of format/case.
+const normalizeMac = (mac) => {
+  if (!mac) return "";
+  const clean = String(mac).toLowerCase().replace(/[^0-9a-f]/g, "");
+  if (clean.length !== 12) return clean; // return as-is if not a full MAC
+  return clean.match(/.{2}/g).join(":");
+};
+
+// Compare an asset record (from Mist/AssetTracker) against an idNumber/name/mac input
+const assetMatchesIdentifier = (asset, identifier) => {
+  if (!asset || !identifier) return false;
+  const raw = asset.raw || asset;
+  const assetName = String(raw.name || asset.name || "").toLowerCase();
+  const assetMac = normalizeMac(raw.mac || asset.mac || "");
+  const input = String(identifier).toLowerCase().trim();
+  const inputMac = normalizeMac(identifier);
+
+  return (
+    assetName === input ||
+    (assetMac && assetMac === inputMac) ||
+    (raw.mac && String(raw.mac).toLowerCase() === input) ||
+    (asset.mac && String(asset.mac).toLowerCase() === input)
+  );
+};
+
+// ============================
 // MIST API HELPERS
 // ============================
 
@@ -531,6 +560,7 @@ exports.createVisitor = async (req, res) => {
         tag = await IdManagement.findOne({
           $or: [
             { macAddress: idNumber.toLowerCase() },
+            { macAddress: normalizeMac(idNumber) },
             { name: idNumber },
             { nickname: idNumber },
           ],
@@ -644,6 +674,7 @@ exports.startVisit = async (req, res) => {
       tag = await IdManagement.findOne({
         $or: [
           { macAddress: idNumber.toLowerCase() },
+          { macAddress: normalizeMac(idNumber) },
           { name: idNumber },
           { nickname: idNumber },
         ],
@@ -750,6 +781,7 @@ exports.endVisit = async (req, res) => {
         {
           $or: [
             { macAddress: (visitor.tagMac || "").toLowerCase() },
+            { macAddress: normalizeMac(visitor.tagMac) },
             { name: visitor.idNumber },
             { assignedVisitor: visitor._id },
           ],
@@ -1753,19 +1785,16 @@ exports.getVisitorLocation = async (req, res) => {
 
     const assets = await fetchAssetLocations();
 
-    const matchedAsset = assets.find(
-      (asset) =>
-        asset.name === visitor.idNumber ||
-        asset.mac === visitor.idNumber ||
-        (asset.raw &&
-          (asset.raw.name === visitor.idNumber ||
-            asset.raw.mac === visitor.idNumber)),
+    const matchedAsset = assets.find((asset) =>
+      assetMatchesIdentifier(asset, visitor.idNumber),
     );
 
     if (!matchedAsset) {
       return res.status(404).json({
         success: false,
-        message: "Asset location not found for this visitor",
+        message: `Asset location not found in Mist for "${visitor.idNumber}"`,
+        hint: "Tag may not be tracked by Mist yet, or MAC format mismatch. Check Mist dashboard → Assets.",
+        mist_asset_count: assets.length,
       });
     }
 
@@ -1887,15 +1916,16 @@ exports.getVisitorCabinet = async (req, res) => {
 
     const assets = await fetchAssetLocations();
 
-    const cabinet = assets.find(
-      (asset) =>
-        asset.name === visitor.idNumber || asset.mac === visitor.idNumber,
+    const cabinet = assets.find((asset) =>
+      assetMatchesIdentifier(asset, visitor.idNumber),
     );
 
     if (!cabinet) {
       return res.status(404).json({
         success: false,
-        message: "Cabinet/asset not found in system",
+        message: `Cabinet/asset "${visitor.idNumber}" not found in Mist system`,
+        hint: "Verify the BLE tag is registered/seen by Mist APs.",
+        mist_asset_count: assets.length,
       });
     }
 
@@ -1931,56 +1961,6 @@ exports.getVisitorCabinet = async (req, res) => {
 };
 
 // ===== UPDATE VISITOR CABINET =====
-// exports.updateVisitorCabinet = async (req, res) => {
-//   try {
-//     const { id } = req.params;
-//     const { idNumber, assetName } = req.body;
-
-//     if (!mongoose.Types.ObjectId.isValid(id)) {
-//       return res.status(400).json({
-//         success: false,
-//         message: "Invalid visitor ID",
-//       });
-//     }
-
-//     if (!idNumber && !assetName) {
-//       return res.status(400).json({
-//         success: false,
-//         message: "idNumber or assetName is required",
-//       });
-//     }
-
-//     const visitor = await QRModel.findById(id);
-
-//     if (!visitor) {
-//       return res.status(404).json({
-//         success: false,
-//         message: "Visitor not found",
-//       });
-//     }
-
-//     visitor.idNumber = idNumber || assetName;
-//     await visitor.save();
-
-//     res.status(200).json({
-//       success: true,
-//       message: "Visitor cabinet updated successfully",
-//       data: {
-//         id: visitor._id,
-//         visitorName: visitor.visitorName,
-//         idNumber: visitor.idNumber,
-//       },
-//     });
-//   } catch (error) {
-//     console.error("Error updating visitor cabinet:", error);
-//     res.status(500).json({
-//       success: false,
-//       message: "Error updating visitor cabinet",
-//       error: error.message,
-//     });
-//   }
-// };
-// Only the relevant function – replace in your file
 exports.updateVisitorCabinet = async (req, res) => {
   try {
     const { id } = req.params;
@@ -2001,7 +1981,6 @@ exports.updateVisitorCabinet = async (req, res) => {
     }
 
     const visitor = await QRModel.findById(id);
-
     if (!visitor) {
       return res.status(404).json({
         success: false,
@@ -2009,46 +1988,104 @@ exports.updateVisitorCabinet = async (req, res) => {
       });
     }
 
-    const newIdNumber = idNumber || assetName;
+    const newIdNumber = (idNumber || assetName).trim();
 
-    // Verify asset exists in Mist
+    // ---- Step 1: Try to verify against Mist / AssetTracker ----
+    let assets = [];
+    let mistReachable = true;
     try {
-      const assets = await fetchAssetLocations();
-      const assetExists = assets.some((asset) => {
-        const rawData = asset.raw || asset;
-        return rawData.name === newIdNumber || rawData.mac === newIdNumber;
-      });
-
-      if (!assetExists) {
-        // Return a list of available assets to help the user
-        const assetNames = assets
-          .map((a) => a.raw?.name || a.name)
-          .filter((name) => name);
-        return res.status(400).json({
-          success: false,
-          message: `Asset "${newIdNumber}" not found in Mist system`,
-          available_assets: assetNames,
-        });
-      }
-    } catch (error) {
-      console.warn("⚠️ Could not verify asset in Mist:", error.message);
-      // Proceed anyway – the location endpoint will fail if asset not found
+      assets = await fetchAssetLocations();
+    } catch (err) {
+      mistReachable = false;
+      console.warn("⚠️ Could not fetch Mist assets:", err.message);
     }
 
-    // Update idNumber (and other fields if your schema supports them)
+    const foundInMist = assets.some((a) =>
+      assetMatchesIdentifier(a, newIdNumber),
+    );
+
+    // ---- Step 2: If not found in Mist, fall back to IdManagement DB ----
+    let foundInDb = false;
+    let matchedDbTag = null;
+    if (!foundInMist) {
+      try {
+        const normalizedInput = normalizeMac(newIdNumber);
+        matchedDbTag = await IdManagement.findOne({
+          $or: [
+            { macAddress: normalizedInput },
+            { macAddress: String(newIdNumber).toLowerCase() },
+            {
+              macAddress: String(newIdNumber)
+                .toLowerCase()
+                .replace(/[^0-9a-f]/g, ""),
+            },
+            { name: newIdNumber },
+            { nickname: newIdNumber },
+          ],
+          isActive: true,
+        });
+        foundInDb = !!matchedDbTag;
+      } catch (err) {
+        console.warn("⚠️ Could not query IdManagement:", err.message);
+      }
+    }
+
+    // ---- Step 3: If found in neither, reject and show what IS available ----
+    if (!foundInMist && !foundInDb) {
+      const availableFromMist = assets
+        .map((a) => {
+          const r = a.raw || a;
+          return r.name || a.name || null;
+        })
+        .filter(Boolean);
+
+      // Also expose DB tags so admin can pick one
+      let availableFromDb = [];
+      try {
+        const dbTags = await IdManagement.find(
+          { isActive: true },
+          "name nickname macAddress status",
+        ).lean();
+        availableFromDb = dbTags.map((t) => ({
+          name: t.name,
+          nickname: t.nickname,
+          mac: normalizeMac(t.macAddress),
+          status: t.status,
+        }));
+      } catch (_) {}
+
+      return res.status(400).json({
+        success: false,
+        message: `Asset "${newIdNumber}" not found in Mist${
+          mistReachable ? "" : " (Mist API unreachable)"
+        } or Tag database`,
+        mist_reachable: mistReachable,
+        available_assets: availableFromMist,
+        available_tags: availableFromDb,
+      });
+    }
+
+    // ---- Step 4: Persist ----
     visitor.idNumber = newIdNumber;
-    // Uncomment if your model has these fields:
-    // visitor.mistAssetId = newIdNumber;
-    // visitor.mistMacAddress = newIdNumber;
     await visitor.save();
 
     res.status(200).json({
       success: true,
-      message: "Visitor cabinet updated successfully",
+      message: foundInMist
+        ? "Visitor cabinet updated successfully (verified in Mist)"
+        : "Visitor cabinet updated successfully (verified in Tag database only — Mist may not track this tag yet)",
       data: {
         id: visitor._id,
         visitorName: visitor.visitorName,
         idNumber: visitor.idNumber,
+        source: foundInMist ? "mist" : "id_management",
+        tag: matchedDbTag
+          ? {
+              name: matchedDbTag.name,
+              nickname: matchedDbTag.nickname,
+              mac: normalizeMac(matchedDbTag.macAddress),
+            }
+          : null,
       },
     });
   } catch (error) {
@@ -2075,6 +2112,7 @@ exports.getAllAssetLocations = async (req, res) => {
           y: rawData.y,
           name: rawData.name,
           mac: rawData.mac,
+          mac_normalized: normalizeMac(rawData.mac),
           map_id: rawData.map_id,
           ap_mac: rawData.ap_mac,
           rssi: rawData.rssi,
@@ -2203,6 +2241,39 @@ exports.resetAssetTracking = async (req, res) => {
       success: false,
       message: "Error resetting tracking",
       error: error.message,
+    });
+  }
+};
+
+// ===== DEBUG: INSPECT WHAT MIST ACTUALLY RETURNS =====
+exports.debugMistAssets = async (req, res) => {
+  try {
+    const assets = await fetchAssetLocations();
+
+    res.status(200).json({
+      success: true,
+      mist_api_base: MIST_API_BASE,
+      mist_site_id: MIST_SITE_ID,
+      token_present: !!MIST_API_TOKEN,
+      token_preview: MIST_API_TOKEN ? MIST_API_TOKEN.slice(0, 8) + "…" : null,
+      asset_count: assets.length,
+      sample: assets.slice(0, 10).map((a) => {
+        const r = a.raw || a;
+        return {
+          name: r.name || a.name || null,
+          mac_raw: r.mac || a.mac || null,
+          mac_normalized: normalizeMac(r.mac || a.mac),
+          last_seen: r.last_seen || null,
+        };
+      }),
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Mist debug failed",
+      error: error.message,
+      response_data: error.response?.data,
+      status: error.response?.status,
     });
   }
 };
